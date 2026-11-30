@@ -120,7 +120,9 @@ interface PositionTrack {
 
 const tracks = new Map<string, MintTrack>();
 const held = new Map<string, PositionTrack>();
-const fillerMints = new Set<string>(); // mints entered on the filler tier.
+const fillerMints = new Set<string>(); // mints holding a filler-tier position.
+let nextClientId = 1;
+const pendingKind = new Map<string, 'strict' | 'filler'>(); // buy client_id -> tier.
 
 function priceOf(vq: bigint, vt: bigint): number {
   if (vt <= 0n || vq <= 0n) return 0;
@@ -197,16 +199,21 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
   const orders: OrderInput[] = [];
 
   // 1. Fold fills first: a buy fill opens our position record, a sell fill
-  // (or a harness close) ends it and starts the re-entry cooldown.
+  // (or a harness close) ends it and starts the re-entry cooldown. A
+  // rejected or failed buy frees its tier record without opening anything.
   for (const f of batch.fills) {
-    if (f.status !== 'filled') continue;
     if (f.side === 'buy') {
+      const kind = pendingKind.get(f.client_id);
+      pendingKind.delete(f.client_id);
+      if (f.status !== 'filled') continue;
       held.set(f.mint, { entrySlot: f.slot, peakRatio: 1 });
-    } else {
-      held.delete(f.mint);
-      fillerMints.delete(f.mint);
-      trackFor(f.mint).cooldownUntil = now + COOLDOWN_SLOTS;
+      if (kind === 'filler') fillerMints.add(f.mint);
+      continue;
     }
+    if (f.status !== 'filled') continue;
+    held.delete(f.mint);
+    fillerMints.delete(f.mint);
+    trackFor(f.mint).cooldownUntil = now + COOLDOWN_SLOTS;
   }
 
   // 2. Fold this batch's events into the tracks. Only mints with an event
@@ -330,9 +337,10 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const free = state.freeCashLamports() - committed;
     if (free < size + txFee) continue;
     if (size < 10_000_000n) continue; // below the harness's minimum buy.
-    orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: MAX_SLIPPAGE_BPS });
+    const clientId = `b${nextClientId++}`;
+    pendingKind.set(clientId, strict ? 'strict' : 'filler');
+    orders.push({ side: 'buy', client_id: clientId, mint, quote_lamports: size, max_slippage_bps: MAX_SLIPPAGE_BPS });
     buysThisBatch += 1;
-    if (!strict) fillerMints.add(mint);
   }
 
   return orders;
